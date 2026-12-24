@@ -13,8 +13,10 @@ import {
   CallToolRequestSchema,
   ListToolsRequestSchema,
 } from '@modelcontextprotocol/sdk/types.js';
-import axios, { AxiosInstance, AxiosError } from 'axios';
-import * as cheerio from 'cheerio';
+import { AjvJsonSchemaValidator } from '@modelcontextprotocol/sdk/validation/ajv';
+import { XMLValidator } from 'fast-xml-parser';
+import axios from 'axios';
+import * as cheerio from 'cheerio/slim';
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -32,398 +34,375 @@ function err(msg: string) {
     isError: true as const,
   };
 }
-
-/** Extract text content between XML tags. Returns first match or null. */
-function xmlTag(xml: string, tag: string): string | null {
-  const re = new RegExp(`<${tag}>([\\s\\S]*?)</${tag}>`);
-  const m = xml.match(re);
-  return m ? m[1].trim() : null;
-}
-
-/** Extract all text contents between XML tags. */
-function xmlTagAll(xml: string, tag: string): string[] {
-  const re = new RegExp(`<${tag}>([\\s\\S]*?)</${tag}>`, 'g');
-  const results: string[] = [];
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(xml)) !== null) {
-    results.push(m[1].trim());
-  }
-  return results;
-}
-
-/** Extract all blocks matching a parent tag, then extract child fields from each. */
-function xmlBlocks(xml: string, blockTag: string, fields: string[]): Record<string, string | null>[] {
-  const blocks = xmlTagAll(xml, blockTag);
-  return blocks.map((block) => {
-    const record: Record<string, string | null> = {};
-    for (const f of fields) {
-      record[f] = xmlTag(block, f);
-    }
-    return record;
-  });
-}
-
-/** Normalize HMDB ID to the full 13-character format (e.g., HMDB0000001). */
-function normalizeHmdbId(id: string): string {
-  const cleaned = id.replace(/\s/g, '').toUpperCase();
-  // Handle both HMDB0000001 and HMDB00001 formats
-  const match = cleaned.match(/^HMDB(\d+)$/);
-  if (!match) return cleaned;
-  return `HMDB${match[1].padStart(7, '0')}`;
-}
-
-// ---------------------------------------------------------------------------
-// API client
-// ---------------------------------------------------------------------------
-
-const BASE_URL = 'https://hmdb.ca';
-
-const api: AxiosInstance = axios.create({
-  baseURL: BASE_URL,
-  timeout: 60000,
+const api = axios.create({
+  baseURL: 'https://hmdb.ca',
+  timeout: 45000,
+  maxRedirects: 5,
+  responseType: 'text',
   headers: {
     'User-Agent': 'HMDB-MCP-Server/1.0.0 (scientific-research)',
-    Accept: 'application/xml, text/html, */*',
+    Accept: 'application/xml, text/html',
   },
-  maxRedirects: 5,
 });
 
-/** Fetch the full XML for a metabolite by HMDB ID. */
-async function fetchMetaboliteXml(hmdbId: string): Promise<string> {
-  const id = normalizeHmdbId(hmdbId);
-  const res = await api.get(`/metabolites/${id}.xml`, { responseType: 'text' });
-  return res.data as string;
+const idPattern = /^HMDB(\d{5}|\d{7})$/i;
+function accession(raw: string) {
+  const match = idPattern.exec(raw.trim());
+  if (!match || !Number(match[1]))
+    throw new Error('Expected HMDB followed by five or seven digits');
+  return 'HMDB' + match[1].padStart(7, '0');
 }
 
-// ---------------------------------------------------------------------------
-// Method handlers
-// ---------------------------------------------------------------------------
+function checkPage(data: unknown): asserts data is string {
+  if (typeof data !== 'string' || !data.trim())
+    throw new Error('HMDB returned an empty or invalid response');
+  if (
+    /<title[^>]*>\s*(?:just a moment|access denied|attention required)|id=["']challenge-form/i.test(
+      data,
+    )
+  )
+    throw new Error('HMDB requires interactive verification');
+}
 
-async function getMetabolite(args: Record<string, unknown>) {
-  const hmdbId = args.hmdb_id as string | undefined;
-  if (!hmdbId) return err('hmdb_id is required (e.g., HMDB0000001)');
-
-  const xml = await fetchMetaboliteXml(hmdbId);
-
-  const name = xmlTag(xml, 'name');
-  const description = xmlTag(xml, 'description');
-  const formula = xmlTag(xml, 'chemical_formula');
-  const smiles = xmlTag(xml, 'smiles');
-  const inchi = xmlTag(xml, 'inchi');
-  const inchikey = xmlTag(xml, 'inchikey');
-  const avgMw = xmlTag(xml, 'average_molecular_weight');
-  const monoMw = xmlTag(xml, 'monisotopic_molecular_weight');
-  const state = xmlTag(xml, 'state');
-  const kingdom = xmlTag(xml, 'kingdom');
-  const directParent = xmlTag(xml, 'direct_parent');
-  const superClass = xmlTag(xml, 'super_class');
-  const hmdbClass = xmlTag(xml, 'class');
-  const subClass = xmlTag(xml, 'sub_class');
-
-  // Biofluid and tissue locations
-  const biofluids = xmlTagAll(xml, 'biofluid');
-  const tissues = xmlTagAll(xml, 'tissue');
-
-  // Pathways (names only)
-  const pathwayNames = xmlTagAll(xml, 'pathway').length > 0
-    ? xmlBlocks(xml, 'pathway', ['name', 'smpdb_id', 'kegg_map_id']).filter((p) => p.name)
-    : [];
-
-  // Disease associations
-  const diseases = xmlBlocks(xml, 'disease', ['name', 'omim_id', 'references']);
-
-  // Truncate description
-  const shortDesc = description && description.length > 1000
-    ? description.slice(0, 1000) + '...'
-    : description;
-
-  return txt({
-    hmdb_id: normalizeHmdbId(hmdbId),
-    name,
-    description: shortDesc,
-    chemical_formula: formula,
-    average_molecular_weight: avgMw,
-    monoisotopic_molecular_weight: monoMw,
-    smiles,
-    inchi,
-    inchikey,
-    state,
-    taxonomy: {
-      kingdom,
-      super_class: superClass,
-      class: hmdbClass,
-      sub_class: subClass,
-      direct_parent: directParent,
-    },
-    biofluid_locations: biofluids,
-    tissue_locations: tissues,
-    pathways: pathwayNames.slice(0, 30),
+type Selection = ReturnType<cheerio.CheerioAPI>;
+function field(node: Selection, key: string) {
+  return node.children(key).first().text().trim() || null;
+}
+function fields(node: Selection, keys: string[]) {
+  return Object.fromEntries(keys.map((key) => [key, field(node, key)]));
+}
+async function record(method: string, raw: string) {
+  const id = accession(raw);
+  const { data } = await api.get<string>(`/metabolites/${id}.xml`);
+  checkPage(data);
+  if (/<!DOCTYPE|<html\b/i.test(data) || XMLValidator.validate(data) !== true)
+    throw new Error('HMDB returned invalid metabolite XML');
+  const $ = cheerio.load(data, { xml: true });
+  const root = $.root().children();
+  const m = root.is('hmdb')
+    ? root.children('metabolite')
+    : root.filter('metabolite');
+  if (
+    root.length !== 1 ||
+    m.length !== 1 ||
+    !field(m, 'name') ||
+    !field(m, 'accession')
+  )
+    throw new Error('Expected one HMDB metabolite with accession and name');
+  const primary = accession(field(m, 'accession')!);
+  const secondary = m
+    .find('secondary_accessions > accession')
+    .toArray()
+    .some((el) => {
+      const value = $(el).text().trim();
+      return idPattern.test(value) && accession(value) === id;
+    });
+  if (id !== primary && !secondary)
+    throw new Error('HMDB returned a different accession');
+  const base = {
+    hmdb_id: primary,
+    name: field(m, 'name'),
+    ...(primary !== id ? { requested_id: id } : {}),
+  };
+  function rows(
+    selector: string,
+    keys: string[],
+    withRefs = false,
+  ): Record<string, unknown>[] {
+    return m
+      .find(selector)
+      .toArray()
+      .map((el) => {
+        const node = $(el);
+        return {
+          ...fields(node, keys),
+          ...(withRefs
+            ? {
+                references: node
+                  .find('references > reference')
+                  .toArray()
+                  .map((item) =>
+                    fields($(item), ['reference_text', 'pubmed_id']),
+                  ),
+              }
+            : {}),
+        };
+      });
+  }
+  if (method === 'get_metabolite_concentrations') {
+    const common = [
+      'biospecimen',
+      'concentration_value',
+      'concentration_units',
+    ];
+    return {
+      ...base,
+      normal_concentrations: rows(
+        'normal_concentrations > concentration, normal_concentration',
+        [...common, 'subject_age', 'subject_sex', 'subject_condition'],
+        true,
+      ),
+      abnormal_concentrations: rows(
+        'abnormal_concentrations > concentration, abnormal_concentration',
+        [...common, 'patient_age', 'patient_sex', 'patient_information'],
+        true,
+      ),
+    };
+  }
+  if (method === 'get_metabolite_spectra') {
+    const ms = ['id', 'ionization_mode', 'collision_energy'];
+    return {
+      ...base,
+      spectra: rows(
+        'spectra > spectrum',
+        ['type', 'spectrum_id', 'nucleus', 'frequency', 'solvent'],
+        true,
+      ),
+      ms_ms_spectra: rows('ms_ms_spectrum', ms),
+      c_ms_spectra: rows('c_ms_spectrum', ms),
+      note: `Spectral metadata only. See https://hmdb.ca/metabolites/${primary}#spectra`,
+    };
+  }
+  const chemical = {
+    ...fields(m, [
+      'chemical_formula',
+      'average_molecular_weight',
+      'smiles',
+      'inchi',
+      'inchikey',
+      'state',
+    ]),
+    monoisotopic_molecular_weight:
+      field(m, 'monoisotopic_molecular_weight') ??
+      field(m, 'monisotopic_molecular_weight'),
+  };
+  if (method === 'get_metabolite_properties') {
+    const props = ['kind', 'value', 'source'];
+    return {
+      ...base,
+      ...chemical,
+      experimental_properties: rows(
+        'experimental_properties > property',
+        props,
+      ),
+      predicted_properties: rows('predicted_properties > property', props),
+    };
+  }
+  const diseases = rows('diseases > disease', ['name', 'omim_id'], true).filter(
+    (row) => row.name,
+  );
+  if (method === 'get_metabolite_diseases')
+    return { ...base, total_diseases: diseases.length, diseases };
+  function locations(selector: string) {
+    return [
+      ...new Set(
+        m
+          .find(selector)
+          .toArray()
+          .map((el) => $(el).text().trim())
+          .filter(Boolean),
+      ),
+    ];
+  }
+  const context = {
+    biofluid_locations: locations(
+      'biofluid_locations > biofluid, biospecimen_locations > biospecimen',
+    ),
+    tissue_locations: locations('tissue_locations > tissue'),
+    cellular_locations: locations(
+      'cellular_locations > cellular, cellular_locations > cellular_location',
+    ),
+  };
+  const pathways = rows('pathways > pathway', [
+    'name',
+    'smpdb_id',
+    'kegg_map_id',
+  ]).filter((row) => row.name);
+  if (method === 'get_metabolite_pathways')
+    return { ...base, ...context, pathways };
+  const description = field(m, 'description');
+  return {
+    ...base,
+    ...chemical,
+    ...context,
+    description:
+      description && description.length > 1000
+        ? description.slice(0, 1000) + '...'
+        : description,
+    taxonomy: fields(m.children('taxonomy'), [
+      'kingdom',
+      'super_class',
+      'class',
+      'sub_class',
+      'direct_parent',
+    ]),
+    pathways: pathways.slice(0, 30),
+    total_pathways: pathways.length,
     diseases: diseases.slice(0, 30),
-  });
-}
-
-async function searchMetabolites(args: Record<string, unknown>) {
-  const query = args.query as string | undefined;
-  if (!query) return err('query is required (e.g., "glucose", "caffeine")');
-
-  const res = await api.get('/unearth/q', {
-    params: {
-      query,
-      searcher: 'metabolites',
-      button: '',
-    },
-    responseType: 'text',
-  });
-
-  const html = res.data as string;
-  const $ = cheerio.load(html);
-  const results: { hmdb_id: string; name: string }[] = [];
-
-  // Parse search result rows - HMDB search results typically have links to metabolite pages
-  $('a[href*="/metabolites/HMDB"]').each((_i, el) => {
-    const href = $(el).attr('href') || '';
-    const match = href.match(/\/metabolites\/(HMDB\d+)/);
-    if (match) {
-      const text = $(el).text().trim();
-      if (text && !results.find((r) => r.hmdb_id === match[1])) {
-        results.push({
-          hmdb_id: match[1],
-          name: text,
-        });
-      }
-    }
-  });
-
-  // Also try parsing table rows if present
-  if (results.length === 0) {
-    $('tr').each((_i, row) => {
-      const cells = $(row).find('td');
-      if (cells.length >= 2) {
-        const idCell = $(cells[0]).text().trim();
-        const nameCell = $(cells[1]).text().trim();
-        if (idCell.match(/^HMDB\d+$/)) {
-          results.push({ hmdb_id: idCell, name: nameCell });
-        }
-      }
-    });
-  }
-
-  const limit = (args.limit as number) || 25;
-
-  return txt({
-    query,
-    total_results: results.length,
-    results: results.slice(0, limit),
-  });
-}
-
-async function getMetaboliteProperties(args: Record<string, unknown>) {
-  const hmdbId = args.hmdb_id as string | undefined;
-  if (!hmdbId) return err('hmdb_id is required');
-
-  const xml = await fetchMetaboliteXml(hmdbId);
-
-  return txt({
-    hmdb_id: normalizeHmdbId(hmdbId),
-    name: xmlTag(xml, 'name'),
-    chemical_formula: xmlTag(xml, 'chemical_formula'),
-    average_molecular_weight: xmlTag(xml, 'average_molecular_weight'),
-    monoisotopic_molecular_weight: xmlTag(xml, 'monisotopic_molecular_weight'),
-    smiles: xmlTag(xml, 'smiles'),
-    inchi: xmlTag(xml, 'inchi'),
-    inchikey: xmlTag(xml, 'inchikey'),
-    state: xmlTag(xml, 'state'),
-    experimental_properties: xmlBlocks(xml, 'property', ['kind', 'value', 'source']),
-    predicted_properties: xmlBlocks(xml, 'property', ['kind', 'value', 'source']),
-  });
-}
-
-async function getMetaboliteSpectra(args: Record<string, unknown>) {
-  const hmdbId = args.hmdb_id as string | undefined;
-  if (!hmdbId) return err('hmdb_id is required');
-
-  const xml = await fetchMetaboliteXml(hmdbId);
-
-  const spectra = xmlBlocks(xml, 'spectrum', [
-    'type',
-    'spectrum_id',
-    'nucleus',
-    'frequency',
-    'solvent',
-    'references',
-  ]);
-
-  // Also extract from spectra section
-  const nmrSpectra = xmlBlocks(xml, 'ms_ms_spectrum', [
-    'id',
-    'ionization_mode',
-    'collision_energy',
-  ]);
-
-  const cSpectra = xmlBlocks(xml, 'c_ms_spectrum', [
-    'id',
-    'ionization_mode',
-    'collision_energy',
-  ]);
-
-  return txt({
-    hmdb_id: normalizeHmdbId(hmdbId),
-    name: xmlTag(xml, 'name'),
-    spectra: spectra.length > 0 ? spectra : undefined,
-    ms_ms_spectra: nmrSpectra.length > 0 ? nmrSpectra : undefined,
-    c_ms_spectra: cSpectra.length > 0 ? cSpectra : undefined,
-    note: 'Full spectral data available at https://hmdb.ca/metabolites/' + normalizeHmdbId(hmdbId) + '#spectra',
-  });
-}
-
-async function getMetabolitePathways(args: Record<string, unknown>) {
-  const hmdbId = args.hmdb_id as string | undefined;
-  if (!hmdbId) return err('hmdb_id is required');
-
-  const xml = await fetchMetaboliteXml(hmdbId);
-
-  const pathways = xmlBlocks(xml, 'pathway', ['name', 'smpdb_id', 'kegg_map_id']);
-
-  // Also extract biological properties context
-  const biofluids = xmlTagAll(xml, 'biofluid');
-  const tissues = xmlTagAll(xml, 'tissue');
-  const cellularLocations = xmlTagAll(xml, 'cellular_location');
-
-  return txt({
-    hmdb_id: normalizeHmdbId(hmdbId),
-    name: xmlTag(xml, 'name'),
-    pathways: pathways.filter((p) => p.name),
-    biofluid_locations: biofluids,
-    tissue_locations: tissues,
-    cellular_locations: cellularLocations,
-  });
-}
-
-async function getMetaboliteDiseases(args: Record<string, unknown>) {
-  const hmdbId = args.hmdb_id as string | undefined;
-  if (!hmdbId) return err('hmdb_id is required');
-
-  const xml = await fetchMetaboliteXml(hmdbId);
-
-  const diseases = xmlBlocks(xml, 'disease', ['name', 'omim_id', 'references']);
-
-  return txt({
-    hmdb_id: normalizeHmdbId(hmdbId),
-    name: xmlTag(xml, 'name'),
     total_diseases: diseases.length,
-    diseases: diseases.filter((d) => d.name),
-  });
+  };
 }
 
-async function getMetaboliteConcentrations(args: Record<string, unknown>) {
-  const hmdbId = args.hmdb_id as string | undefined;
-  if (!hmdbId) return err('hmdb_id is required');
+type Args = Record<string, unknown>;
 
-  const xml = await fetchMetaboliteXml(hmdbId);
-
-  const normalConcentrations = xmlBlocks(xml, 'normal_concentration', [
-    'biospecimen',
-    'concentration_value',
-    'concentration_units',
-    'subject_age',
-    'subject_sex',
-    'subject_condition',
-    'references',
-  ]);
-
-  const abnormalConcentrations = xmlBlocks(xml, 'abnormal_concentration', [
-    'biospecimen',
-    'concentration_value',
-    'concentration_units',
-    'patient_age',
-    'patient_sex',
-    'patient_information',
-    'references',
-  ]);
-
-  return txt({
-    hmdb_id: normalizeHmdbId(hmdbId),
-    name: xmlTag(xml, 'name'),
-    normal_concentrations: normalConcentrations,
-    abnormal_concentrations: abnormalConcentrations,
-  });
+function displayedMass(value: string) {
+  // Ignore combined formula/weight cells rather than guessing which number is the mass.
+  const match = value.match(
+    /^(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d+))?(?:\s*Da)?$/i,
+  );
+  if (!match) return null;
+  const weight = Number(match[1].replaceAll(',', '') + '.' + (match[2] ?? ''));
+  if (!Number.isFinite(weight)) return null;
+  const rounding = 0.5 * 10 ** -(match[2]?.length ?? 0);
+  return { weight, rounding };
 }
 
-async function searchByMass(args: Record<string, unknown>) {
+async function search(args: Args) {
   const mass = args.mass as number | undefined;
-  if (!mass) return err('mass is required (molecular weight in Da)');
-
-  const tolerance = (args.tolerance as number) || 0.05;
-
-  // HMDB has a mass search via the web interface
-  const res = await api.get('/spectra/ms/search', {
-    params: {
-      utf8: '\u2713',
-      query_masses: mass.toString(),
-      tolerance: tolerance.toString(),
-      tolerance_units: 'Da',
-      adduct_type: 'M-H',
-      commit: 'Search',
+  const tolerance = (args.tolerance as number | undefined) ?? 0.05;
+  const query = (args.query as string | undefined)?.trim();
+  const page = (args.page as number | undefined) ?? 1;
+  const limit = (args.limit as number | undefined) ?? 25;
+  const range =
+    mass === undefined
+      ? null
+      : {
+          query_from: Math.max(0, mass - tolerance),
+          query_to: mass + tolerance,
+        };
+  if (range && !Number.isFinite(range.query_to))
+    throw new Error('Invalid mass range');
+  const { data } = await api.get<string>(
+    range ? '/structures/search/metabolites/mass' : '/unearth/q',
+    {
+      params: range
+        ? { ...range, search_type: 'monoisotopic', commit: 'Search', page }
+        : { query, searcher: 'metabolites', page },
     },
-    responseType: 'text',
-  });
-
-  const html = res.data as string;
-  const $ = cheerio.load(html);
-  const results: { hmdb_id: string; name: string; adduct: string; adduct_mw: string }[] = [];
-
-  // Parse search results table
-  $('table tbody tr').each((_i, row) => {
-    const cells = $(row).find('td');
-    if (cells.length >= 3) {
-      const idLink = $(cells[0]).find('a[href*="HMDB"]');
-      const href = idLink.attr('href') || '';
-      const hmdbMatch = href.match(/(HMDB\d+)/);
-      if (hmdbMatch) {
-        results.push({
-          hmdb_id: hmdbMatch[1],
-          name: $(cells[1]).text().trim() || idLink.text().trim(),
-          adduct: $(cells[2]).text().trim(),
-          adduct_mw: $(cells[3]).text().trim(),
-        });
-      }
+  );
+  checkPage(data);
+  const $ = cheerio.load(data);
+  $('script,style').remove();
+  const body = $.root().text().replace(/\s+/g, ' ');
+  const display = body.match(
+    /displaying metabolites\s+([\d,]+)\s*[-–]\s*([\d,]+)\s+of\s+([\d,]+)\s+in total/i,
+  );
+  const count =
+    display?.[3] ?? body.match(/returned\s+([\d,]+)\s+results?\b/i)?.[1];
+  const parseCount = (text: string) => Number(text.replaceAll(',', ''));
+  const total = count ? parseCount(count) : null;
+  const next =
+    total !== 0 &&
+    $('a[rel="next"],li.next:not(.disabled) a,a.next_page').length > 0;
+  $('nav,footer,aside,.pagination,.popular,.suggestions').remove();
+  const results = new Map<
+    string,
+    {
+      hmdb_id: string;
+      name: string | null;
+      monoisotopic_molecular_weight?: number;
+      display_rounded?: boolean;
     }
-  });
-
-  // Fallback: parse any HMDB links from the page
-  if (results.length === 0) {
-    $('a[href*="/metabolites/HMDB"]').each((_i, el) => {
-      const href = $(el).attr('href') || '';
-      const match = href.match(/\/metabolites\/(HMDB\d+)/);
-      if (match) {
-        const text = $(el).text().trim();
-        if (text && !results.find((r) => r.hmdb_id === match[1])) {
-          results.push({
-            hmdb_id: match[1],
-            name: text,
-            adduct: '',
-            adduct_mw: '',
-          });
-        }
-      }
-    });
+  >();
+  const links = $('a[href*="/metabolites/HMDB"]');
+  for (const el of total === 0 ? [] : links.toArray()) {
+    const link = $(el);
+    const match = link
+      .attr('href')
+      ?.match(
+        /^(?:https?:\/\/(?:www\.)?hmdb\.ca)?\/metabolites\/(HMDB\d{5}(?:\d{2})?)\/?(?:\?.*)?$/i,
+      );
+    if (!match) continue;
+    const row = link.closest('tr');
+    const card = link.closest(
+      '.result, .search-result, .result-item, .unearth-search-hit, .search-hit, .media, .results > li, .search-results > li, .unearth-results > li, .hit, .metabolite-result',
+    );
+    if (!row.length && !card.length) continue;
+    const hmdb_id = accession(match[1]);
+    const cells = row.children('td');
+    const headings = row
+      .closest('table')
+      .find('tr')
+      .first()
+      .children('th')
+      .toArray()
+      .map((node) => $(node).text().trim());
+    if (
+      !card.length &&
+      total === null &&
+      !headings.some((h) => /HMDB|metabolite|monoisotopic|exact mass/i.test(h))
+    )
+      continue;
+    const col = (pattern: RegExp) => {
+      const i = headings.findIndex((h) => pattern.test(h));
+      return i < 0 ? '' : cells.eq(i).text().trim();
+    };
+    const label = link.text().trim();
+    const name =
+      col(/^(?:common |metabolite )?name$/i) ||
+      card.find('.name, .metabolite-name').first().text().trim() ||
+      (label &&
+      !idPattern.test(label) &&
+      !/^(?:view(?: details)?|details)$/i.test(label)
+        ? label
+        : null);
+    const value = displayedMass(col(/monoisotopic|exact mass/i));
+    const prior = results.get(hmdb_id);
+    if (value && range) {
+      const { weight, rounding } = value;
+      const outside = Math.max(
+        range.query_from - weight,
+        weight - range.query_to,
+      );
+      if (outside > rounding + Number.EPSILON * weight)
+        throw new Error('Unexpected HMDB mass result outside requested range');
+      results.set(hmdb_id, {
+        hmdb_id,
+        name: name || prior?.name || null,
+        monoisotopic_molecular_weight: weight,
+        ...(outside > 0 ? { display_rounded: true } : {}),
+      });
+    } else if (!prior || (!prior.name && name))
+      results.set(hmdb_id, { ...prior, hmdb_id, name });
   }
-
-  const limit = (args.limit as number) || 25;
-
-  return txt({
-    query_mass: mass,
-    tolerance,
-    tolerance_units: 'Da',
-    total_results: results.length,
-    results: results.slice(0, limit),
-  });
+  const empty =
+    total === 0 ||
+    /\bno (?:matching )?(?:metabolites|results|matches) (?:were )?found\b/i.test(
+      body,
+    );
+  if (!results.size && (!empty || total))
+    throw new Error('Unrecognised HMDB search response or unavailable page');
+  if (total !== null && total < results.size)
+    throw new Error('Inconsistent HMDB search result count');
+  if (
+    display &&
+    results.size &&
+    results.size !== parseCount(display[2]) - parseCount(display[1]) + 1
+  )
+    throw new Error('Incomplete HMDB search page');
+  const more =
+    next ||
+    (display && total !== null
+      ? parseCount(display[2]) < total
+      : page === 1 && total !== null && results.size < total);
+  return {
+    ...(range
+      ? {
+          query_mass: mass,
+          tolerance,
+          tolerance_units: 'Da',
+          mass_type: 'monoisotopic',
+        }
+      : { query }),
+    page,
+    total_results: total ?? (results.size ? null : 0),
+    page_results: results.size,
+    returned: Math.min(limit, results.size),
+    truncated: results.size > limit,
+    has_more: more,
+    results: [...results.values()].slice(0, limit),
+  };
 }
-
-// ---------------------------------------------------------------------------
-// Server setup
-// ---------------------------------------------------------------------------
-
 const METHODS = [
   'get_metabolite',
   'search_metabolites',
@@ -434,118 +413,112 @@ const METHODS = [
   'get_metabolite_concentrations',
   'search_by_mass',
 ] as const;
-
+const methodRules = METHODS.map((method) => {
+  const required =
+    method === 'search_by_mass'
+      ? 'mass'
+      : method === 'search_metabolites'
+        ? 'query'
+        : 'hmdb_id';
+  const allowed = ['method', required];
+  if (required !== 'hmdb_id') allowed.push('limit', 'page');
+  if (required === 'mass') allowed.push('tolerance');
+  return {
+    if: { required: ['method'], properties: { method: { const: method } } },
+    then: {
+      required: ['method', required],
+      properties: Object.fromEntries(allowed.map((key) => [key, {}])),
+      additionalProperties: false,
+    },
+  };
+});
+const schema = {
+  type: 'object' as const,
+  required: ['method'],
+  additionalProperties: false,
+  properties: {
+    method: { type: 'string', enum: [...METHODS] },
+    hmdb_id: {
+      type: 'string',
+      pattern: '^\\s*[Hh][Mm][Dd][Bb](?:[0-9]{5}|[0-9]{7})\\s*$',
+      description: 'HMDB accession such as HMDB0000001 or HMDB00001.',
+    },
+    query: {
+      type: 'string',
+      pattern: '\\S',
+      maxLength: 500,
+      description: 'Metabolite name or keyword.',
+    },
+    mass: {
+      type: 'number',
+      exclusiveMinimum: 0,
+      description: 'Neutral monoisotopic mass in Da.',
+    },
+    tolerance: {
+      type: 'number',
+      minimum: 0,
+      description:
+        'Absolute tolerance in Da on each side of mass. Default 0.05.',
+    },
+    limit: {
+      type: 'integer',
+      minimum: 1,
+      maximum: 100,
+      description: 'Maximum items from the requested page. Default 25.',
+    },
+    page: {
+      type: 'integer',
+      minimum: 1,
+      maximum: Number.MAX_SAFE_INTEGER,
+      description: 'One-based HMDB results page. Default 1.',
+    },
+  },
+};
+const check = new AjvJsonSchemaValidator().getValidator({
+  ...schema,
+  allOf: methodRules,
+});
 const server = new Server(
   { name: 'hmdb-server', version: '1.0.0' },
   { capabilities: { tools: {} } },
 );
-
 server.setRequestHandler(ListToolsRequestSchema, async () => ({
   tools: [
     {
       name: 'hmdb_data',
       description:
-        'Query the Human Metabolome Database (HMDB) for metabolite data including chemical properties, biological pathways, disease associations, concentrations, and spectral data. Choose a method and supply its parameters.',
-      inputSchema: {
-        type: 'object' as const,
-        properties: {
-          method: {
-            type: 'string',
-            enum: METHODS as unknown as string[],
-            description: [
-              'get_metabolite - Fetch comprehensive metabolite data by HMDB ID (name, formula, SMILES, InChI, description, locations, pathways, diseases)',
-              'search_metabolites - Search HMDB by metabolite name or keyword',
-              'get_metabolite_properties - Fetch chemical/physical properties (MW, logP, pKa, solubility, state)',
-              'get_metabolite_spectra - Get spectral data references (NMR, MS/MS) for a metabolite',
-              'get_metabolite_pathways - Get biological pathways, biofluid/tissue/cellular locations',
-              'get_metabolite_diseases - Get disease associations with OMIM references',
-              'get_metabolite_concentrations - Get normal and abnormal concentration data across biofluids',
-              'search_by_mass - Search metabolites by molecular weight with tolerance',
-            ].join('\n'),
-          },
-          hmdb_id: {
-            type: 'string',
-            description:
-              'HMDB accession ID (e.g., HMDB0000001 or HMDB00001). Used by get_metabolite, get_metabolite_properties, get_metabolite_spectra, get_metabolite_pathways, get_metabolite_diseases, get_metabolite_concentrations.',
-          },
-          query: {
-            type: 'string',
-            description: 'Search term for search_metabolites (e.g., "glucose", "caffeine", "dopamine").',
-          },
-          mass: {
-            type: 'number',
-            description: 'Molecular weight in Daltons for search_by_mass.',
-          },
-          tolerance: {
-            type: 'number',
-            description: 'Mass tolerance in Da for search_by_mass (default: 0.05).',
-          },
-          limit: {
-            type: 'integer',
-            description: 'Max results to return for search methods (default: 25).',
-          },
-        },
-        required: ['method'],
-      },
+        'Read HMDB records. All get methods require hmdb_id. For search_metabolites use query. For search_by_mass use mass and optional tolerance. Both searches accept page and limit. Spectra are metadata only.',
+      inputSchema: schema,
+      _meta: { methodRules },
     },
   ],
 }));
-
 server.setRequestHandler(CallToolRequestSchema, async (request) => {
-  if (request.params.name !== 'hmdb_data') {
-    return err(`Unknown tool: ${request.params.name}`);
-  }
-
-  const args = (request.params.arguments ?? {}) as Record<string, unknown>;
-  const method = args.method as string;
-
+  if (request.params.name !== 'hmdb_data') return err('Unknown tool');
+  const args = request.params.arguments ?? {};
+  const validation = check(args);
+  if (!validation.valid) return err(validation.errorMessage);
   try {
-    switch (method) {
-      case 'get_metabolite':
-        return await getMetabolite(args);
-      case 'search_metabolites':
-        return await searchMetabolites(args);
-      case 'get_metabolite_properties':
-        return await getMetaboliteProperties(args);
-      case 'get_metabolite_spectra':
-        return await getMetaboliteSpectra(args);
-      case 'get_metabolite_pathways':
-        return await getMetabolitePathways(args);
-      case 'get_metabolite_diseases':
-        return await getMetaboliteDiseases(args);
-      case 'get_metabolite_concentrations':
-        return await getMetaboliteConcentrations(args);
-      case 'search_by_mass':
-        return await searchByMass(args);
-      default:
-        return err(`Unknown method: ${method}. Valid: ${METHODS.join(', ')}`);
-    }
-  } catch (e: unknown) {
-    const axErr = e as AxiosError;
-    if (axErr.response) {
-      const status = axErr.response.status;
-      if (status === 403) {
+    return txt(
+      args.hmdb_id
+        ? await record(args.method as string, args.hmdb_id as string)
+        : await search(args),
+    );
+  } catch (error) {
+    if (axios.isAxiosError(error)) {
+      const status = error.response?.status;
+      if (status === 403)
         return err(
-          `HMDB returned 403 Forbidden. The site may be behind Cloudflare protection. ` +
-          `Try again later or check if hmdb.ca is accessible from your network.`
+          'HMDB returned HTTP 403. Interactive verification may be required.',
         );
-      }
-      if (status === 404) {
-        return err(`Metabolite not found. Check the HMDB ID format (e.g., HMDB0000001).`);
-      }
-      return err(`HMDB ${status}: ${axErr.response.statusText}`);
+      if (status === 404 && args.hmdb_id)
+        return err('HMDB metabolite not found');
+      if (status) return err(`HMDB request failed (HTTP ${status})`);
+      return err(`HMDB request failed (${error.code ?? 'network error'})`);
     }
-    return err(e instanceof Error ? e.message : String(e));
+    return err(
+      error instanceof Error ? error.message : 'Invalid HMDB response',
+    );
   }
 });
-
-async function main() {
-  const transport = new StdioServerTransport();
-  await server.connect(transport);
-  console.error('HMDB MCP Server running on stdio');
-}
-
-main().catch((e) => {
-  console.error('Server error:', e);
-  process.exit(1);
-});
+await server.connect(new StdioServerTransport());
