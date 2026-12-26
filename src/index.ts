@@ -398,6 +398,10 @@ async function search(args: Args) {
     total_results: total ?? (results.size ? null : 0),
     page_results: results.size,
     returned: Math.min(limit, results.size),
+    // limit trims this provider page, it does not change provider page boundaries.
+    ...(results.size > limit && {
+      continuation: { page, limit: results.size, skip_already_returned: limit },
+    }),
     truncated: results.size > limit,
     has_more: more,
     results: [...results.values()].slice(0, limit),

@@ -101,6 +101,7 @@ test('deduplicates pages and distinguishes totals from returned records', async 
   assert.equal(r.page_results, 2);
   assert.equal(r.returned, 1);
   assert.equal(r.has_more, true);
+  assert.deepEqual(r.continuation, { page: 2, limit: 2, skip_already_returned: 1 });
   assert.equal(r.truncated, true);
   assert.deepEqual(r.results, [
     { hmdb_id: 'HMDB0000001', name: 'Example & Co' },
